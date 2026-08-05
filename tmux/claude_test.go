@@ -15,7 +15,7 @@ func TestEncodePath(t *testing.T) {
 		{"/Users/foo/bar", "-Users-foo-bar"},
 		{"/home/user/project", "-home-user-project"},
 		// Claude Code encodes "." as "-" too (e.g. .worktrees, .config).
-		{"/Users/koma/proj/.worktrees/x", "-Users-koma-proj--worktrees-x"},
+		{"/Users/dev/proj/.worktrees/x", "-Users-dev-proj--worktrees-x"},
 		{"/Users/foo/my.app", "-Users-foo-my-app"},
 		{"", ""},
 	}
