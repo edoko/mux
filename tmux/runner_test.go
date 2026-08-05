@@ -56,11 +56,24 @@ func withMock(t *testing.T, fn func(m *mockRunner)) {
 	fn(m)
 }
 
+// tmux writes the actual failure reason ("duplicate session: dev",
+// "can't find session: x") to stderr; a bare "exit status 1" is useless to
+// the user, so Run must surface it.
+func TestExecRunnerRunIncludesStderr(t *testing.T) {
+	err := execRunner{}.Run("sh", "-c", "echo 'duplicate session: dev' >&2; exit 1")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "duplicate session: dev") {
+		t.Errorf("error %q should contain the stderr text", err.Error())
+	}
+}
+
 func TestListSessionsWithMock(t *testing.T) {
 	withMock(t, func(m *mockRunner) {
 		now := time.Now().Unix()
-		line1 := fmt.Sprintf("dev|2|%d|1|/home/user/dev|%d|bash|100", now-3600, now-60)
-		line2 := fmt.Sprintf("ai|1|%d|0|/home/user/ai|%d|claude|200", now-7200, now-120)
+		line1 := fmt.Sprintf("$0|dev|2|%d|1|/home/user/dev|%d|bash|100", now-3600, now-60)
+		line2 := fmt.Sprintf("$1|ai|1|%d|0|/home/user/ai|%d|claude|200", now-7200, now-120)
 		out := line1 + "\n" + line2
 
 		// Mock the list-sessions call
