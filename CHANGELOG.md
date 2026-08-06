@@ -26,17 +26,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/test-fixture.sh` for spinning up test sessions with multiple windows/panes
 
 ### Changed
+- Attaching now carries `attach-session -d` semantics: every other client attached to the target session is detached first (both the `attach-session` path and the in-tmux `switch-client` path). A stale client left attached elsewhere forced a full window resize on every attach under `window-size latest`, making sessions full of TUI panes repaint their entire viewport at once — over a slow SSH link that read as a frozen client
+- Expanded windows/panes now refresh every 2s instead of every 500ms tick, cutting the number of tmux client commands issued per tick
 - `Session.Windows` (int) split into `Session.WindowCount` (int) + `Session.Windows` ([]Window) — the latter is lazily populated on demand
 - `AttachToSession(name)` signature extended to `AttachToSession(name, windowIdx, paneIdx)` — pass `-1` to keep tmux defaults
 - Cross-platform `shortenPath` using `os.UserHomeDir()` instead of hardcoded `/Users/`
 - Go version in go.mod updated to stable release
 
 ### Changed (API)
+- `tmux.Session` gains an `ActivePaneID` field (`#{pane_id}`, e.g. `%3`) — the active pane of the session's active window
 - `tmux.Session` gains an `ID` field (`#{session_id}`, e.g. `$5`) — the value to use for every `-t` target
 - `tmux.KillSession` / `tmux.RenameSession` / `tmux.ListWindows` / `tmux.ListPanes` now expect `Session.ID` (a tmux target) instead of the session name
 - `ui.Model.AttachName` now returns the tmux session ID rather than the display name (still passed straight to `AttachToSession`)
 
 ### Fixed
+- Near-frozen tmux client over slow SSH links, caused by mux stacking work without backpressure:
+  - The 500ms tick no longer re-dispatches `list-sessions` / `capture-pane` / token-usage loads while the previous call is still running — on a slow host the unbounded backlog of tmux client commands starved the single-threaded tmux server (and its key handling)
+  - `FindClaudeSession` results (including misses) are now cached per pane PID with a TTL — previously a `pgrep` was spawned on every tick while an AI session was selected
+  - Previewing the session mux itself runs in no longer captures mux's own pane — the feedback loop changed the preview content every tick, forcing a full preview repaint 2×/s; a placeholder is shown instead
 - Sessions whose names contain tmux target-syntax characters (`.` `:` `$` `=`, e.g. `v1.2`) could be created but never killed, renamed, previewed, or attached from mux — all `-t` targeting now uses the immutable session ID instead of the name
 - TUI crash (`index out of range`) when the preview panel was 8 rows or shorter with a Claude token line visible (small terminals and `mux popup` on short clients)
 - Token/cost readout was permanently blank for any session whose working directory contains a dot (`.worktrees/…`, `~/.config/…`) — Claude Code encodes `.` as `-` in its projects directory and `encodePath` now matches

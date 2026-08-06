@@ -62,9 +62,47 @@ var (
 	usageCacheMu sync.Mutex
 )
 
+// cachedClaudeSession memoizes a FindClaudeSession result — including the
+// negative case, so panes without a Claude session don't re-run pgrep either.
+type cachedClaudeSession struct {
+	sessionID string
+	cwd       string
+	err       error
+	expiresAt time.Time
+}
+
+var (
+	claudeSessionCache   = make(map[int]cachedClaudeSession) // panePID → lookup result
+	claudeSessionCacheMu sync.Mutex
+)
+
 // FindClaudeSession locates a Claude Code session file for a given tmux pane PID.
 // It scans child processes to find the Claude PID, then reads its session file.
+// Results are cached by panePID with a TTL: the UI calls this on every tick,
+// and an uncached lookup spawns a pgrep each time.
 func FindClaudeSession(panePID int) (sessionID string, cwd string, err error) {
+	claudeSessionCacheMu.Lock()
+	if cached, ok := claudeSessionCache[panePID]; ok && time.Now().Before(cached.expiresAt) {
+		claudeSessionCacheMu.Unlock()
+		return cached.sessionID, cached.cwd, cached.err
+	}
+	claudeSessionCacheMu.Unlock()
+
+	sessionID, cwd, err = findClaudeSession(panePID)
+
+	claudeSessionCacheMu.Lock()
+	claudeSessionCache[panePID] = cachedClaudeSession{
+		sessionID: sessionID,
+		cwd:       cwd,
+		err:       err,
+		expiresAt: time.Now().Add(claudeSessionsTTL),
+	}
+	claudeSessionCacheMu.Unlock()
+
+	return sessionID, cwd, err
+}
+
+func findClaudeSession(panePID int) (sessionID string, cwd string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", "", err

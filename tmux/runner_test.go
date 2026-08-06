@@ -9,8 +9,9 @@ import (
 
 // mockRunner records calls and returns pre-configured responses.
 type mockRunner struct {
-	outputs map[string]mockResult
-	runs    []string
+	outputs     map[string]mockResult
+	outputCalls map[string]int // key → number of Output invocations
+	runs        []string
 }
 
 type mockResult struct {
@@ -19,7 +20,10 @@ type mockResult struct {
 }
 
 func newMockRunner() *mockRunner {
-	return &mockRunner{outputs: make(map[string]mockResult)}
+	return &mockRunner{
+		outputs:     make(map[string]mockResult),
+		outputCalls: make(map[string]int),
+	}
 }
 
 func (m *mockRunner) key(name string, args ...string) string {
@@ -32,6 +36,7 @@ func (m *mockRunner) OnOutput(out []byte, err error, name string, args ...string
 
 func (m *mockRunner) Output(name string, args ...string) ([]byte, error) {
 	k := m.key(name, args...)
+	m.outputCalls[k]++
 	if r, ok := m.outputs[k]; ok {
 		return r.out, r.err
 	}
@@ -48,10 +53,13 @@ func withMock(t *testing.T, fn func(m *mockRunner)) {
 	m := newMockRunner()
 	old := runner
 	SetRunner(m)
-	// Clear command cache to avoid cross-test interference
+	// Clear command caches to avoid cross-test interference
 	cmdCacheMu.Lock()
 	cmdCache = make(map[int]cachedCommand)
 	cmdCacheMu.Unlock()
+	claudeSessionCacheMu.Lock()
+	claudeSessionCache = make(map[int]cachedClaudeSession)
+	claudeSessionCacheMu.Unlock()
 	defer func() { runner = old }()
 	fn(m)
 }
@@ -72,8 +80,8 @@ func TestExecRunnerRunIncludesStderr(t *testing.T) {
 func TestListSessionsWithMock(t *testing.T) {
 	withMock(t, func(m *mockRunner) {
 		now := time.Now().Unix()
-		line1 := fmt.Sprintf("$0|dev|2|%d|1|/home/user/dev|%d|bash|100", now-3600, now-60)
-		line2 := fmt.Sprintf("$1|ai|1|%d|0|/home/user/ai|%d|claude|200", now-7200, now-120)
+		line1 := fmt.Sprintf("$0|dev|2|%d|1|/home/user/dev|%d|bash|100|%%1", now-3600, now-60)
+		line2 := fmt.Sprintf("$1|ai|1|%d|0|/home/user/ai|%d|claude|200|%%2", now-7200, now-120)
 		out := line1 + "\n" + line2
 
 		// Mock the list-sessions call

@@ -22,6 +22,10 @@ const (
 
 	// Timing
 	refreshInterval = 500 * time.Millisecond
+	// Expanded windows/panes change far less often than the preview; refreshing
+	// them every tick multiplies tmux client commands per tick, which starves
+	// the single-threaded tmux server on slow hosts.
+	subtreeRefreshInterval = 2 * time.Second
 
 	// Display limits
 	maxSessionNameDisplay = 18
@@ -63,6 +67,15 @@ type Model struct {
 	previewKey     previewKey       // (session, window, pane) the cache belongs to
 	tokenUsage     *tmux.TokenUsage // cached token usage for current AI session
 	tokenSession   string           // session name the token cache belongs to
+	selfPaneID     string           // $TMUX_PANE of the pane mux runs in ("" outside tmux)
+
+	// In-flight guards: the tick loop must not stack a second identical
+	// command while the previous one is still running — on a slow host the
+	// backlog itself is what freezes the tmux server (and the client's keys).
+	sessionsInFlight   bool
+	previewInFlight    bool
+	tokenInFlight      bool
+	lastSubtreeRefresh time.Time
 }
 
 type tickMsg time.Time
@@ -143,7 +156,10 @@ func loadTokenUsage(sessionName string, panePID int) tea.Cmd {
 
 // NewModel returns a new Model with default settings.
 func NewModel() Model {
-	return Model{tree: newTreeState()}
+	return Model{
+		tree:       newTreeState(),
+		selfPaneID: os.Getenv("TMUX_PANE"),
+	}
 }
 
 func (m Model) Init() tea.Cmd {
@@ -158,31 +174,44 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		cmds := []tea.Cmd{loadSessions, tick()}
+		cmds := []tea.Cmd{tick()}
+		if !m.sessionsInFlight {
+			m.sessionsInFlight = true
+			cmds = append(cmds, loadSessions)
+		}
 		if it := m.currentItem(); it != nil {
-			cmds = append(cmds, refreshPreview(previewKeyForItem(*it)))
-			if tmux.IsAICommand(it.session.ActiveCommand) {
+			if !m.previewInFlight && !m.isSelfPreview(it) {
+				m.previewInFlight = true
+				cmds = append(cmds, refreshPreview(previewKeyForItem(*it)))
+			}
+			if tmux.IsAICommand(it.session.ActiveCommand) && !m.tokenInFlight {
+				m.tokenInFlight = true
 				cmds = append(cmds, loadTokenUsage(it.session.Name, it.session.PanePID))
 			}
 		}
-		// Refresh windows/panes for expanded subtrees
-		for name := range m.tree.expandedSession {
-			if target := m.sessionTargetByName(name); target != "" {
-				cmds = append(cmds, loadWindows(name, target))
+		// Refresh windows/panes for expanded subtrees — on a slower cadence
+		// than the tick: expansion changes dispatch their own loads anyway.
+		if time.Since(m.lastSubtreeRefresh) >= subtreeRefreshInterval {
+			m.lastSubtreeRefresh = time.Now()
+			for name := range m.tree.expandedSession {
+				if target := m.sessionTargetByName(name); target != "" {
+					cmds = append(cmds, loadWindows(name, target))
+				}
 			}
-		}
-		for sessionName, windows := range m.tree.expandedWindow {
-			target := m.sessionTargetByName(sessionName)
-			if target == "" {
-				continue
-			}
-			for windowIdx := range windows {
-				cmds = append(cmds, loadPanes(sessionName, target, windowIdx))
+			for sessionName, windows := range m.tree.expandedWindow {
+				target := m.sessionTargetByName(sessionName)
+				if target == "" {
+					continue
+				}
+				for windowIdx := range windows {
+					cmds = append(cmds, loadPanes(sessionName, target, windowIdx))
+				}
 			}
 		}
 		return m, tea.Batch(cmds...)
 
 	case sessionsLoadedMsg:
+		m.sessionsInFlight = false
 		m.err = msg.err
 		// An empty result is a real state (last session killed, server gone);
 		// only a listing error leaves the previous list on screen.
@@ -213,11 +242,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case previewLoadedMsg:
+		m.previewInFlight = false
 		m.previewKey = msg.key
 		m.previewContent = msg.content
 		return m, nil
 
 	case tokenUsageLoadedMsg:
+		m.tokenInFlight = false
 		m.tokenSession = msg.sessionName
 		m.tokenUsage = msg.usage
 		return m, nil
@@ -394,12 +425,26 @@ func (m Model) collapseCurrent() (tea.Model, tea.Cmd) {
 }
 
 // refreshCurrentPreview returns a tea.Cmd to capture the pane targeted by the
-// current cursor position. Returns nil when there is no current item.
+// current cursor position. Returns nil when there is no current item or the
+// target is the pane mux itself runs in. Cursor-driven refreshes bypass the
+// tick's in-flight guard (a keypress is bounded by typing speed) but still
+// mark the flag so the next tick doesn't double-dispatch.
 func (m *Model) refreshCurrentPreview() tea.Cmd {
-	if it := m.currentItem(); it != nil {
+	if it := m.currentItem(); it != nil && !m.isSelfPreview(it) {
+		m.previewInFlight = true
 		return refreshPreview(previewKeyForItem(*it))
 	}
 	return nil
+}
+
+// isSelfPreview reports whether the item's capture target resolves to the
+// pane mux itself is running in. Capturing our own pane feeds the previous
+// frame back into the preview, so the content changes every tick and forces
+// a full preview repaint 2×/s — a constant output stream over SSH.
+func (m *Model) isSelfPreview(it *listItem) bool {
+	return m.selfPaneID != "" &&
+		it.kind == itemSession &&
+		it.session.ActivePaneID == m.selfPaneID
 }
 
 // findItemIndex returns the index of the matching listItem, or -1 if not found.
@@ -573,7 +618,9 @@ func (m Model) viewMain() string {
 	currentItem := m.currentItem()
 	currentSession := m.currentSession()
 	cachedContent := ""
-	if currentItem != nil && m.previewKey == previewKeyForItem(*currentItem) {
+	if currentItem != nil && m.isSelfPreview(currentItem) {
+		cachedContent = "(mux is running in this pane — preview skipped)"
+	} else if currentItem != nil && m.previewKey == previewKeyForItem(*currentItem) {
 		cachedContent = m.previewContent
 	}
 	var tokenUsage *tmux.TokenUsage
@@ -667,6 +714,13 @@ func (m Model) AttachPaneIndex() int {
 // window; pass paneIdx == -1 to keep the active pane within that window.
 //
 // If already inside tmux, uses switch-client. Otherwise, uses attach-session.
+//
+// Both paths carry `attach-session -d` semantics: every other client attached
+// to the target session is detached first. A stale client left attached (e.g.
+// an office terminal) forces a full window resize on every attach under the
+// default `window-size latest`, which makes sessions full of TUI panes
+// (Claude Code agents 등) repaint their entire viewport at once — over a slow
+// SSH link that reads as a frozen client.
 func AttachToSession(name string, windowIdx, paneIdx int) error {
 	tmuxPath, err := exec.LookPath("tmux")
 	if err != nil {
@@ -689,7 +743,31 @@ func AttachToSession(name string, windowIdx, paneIdx int) error {
 	}
 
 	if os.Getenv("TMUX") != "" {
+		detachOtherClients(tmuxPath, name)
 		return exec.Command(tmuxPath, "switch-client", "-t", name).Run()
 	}
-	return syscall.Exec(tmuxPath, []string{"tmux", "attach-session", "-t", name}, os.Environ())
+	return syscall.Exec(tmuxPath, []string{"tmux", "attach-session", "-d", "-t", name}, os.Environ())
+}
+
+// detachOtherClients replicates `attach-session -d` for the switch-client
+// path: it detaches every client attached to the target session except the
+// one mux itself is running on. Best-effort — any failure just leaves the
+// other clients attached, which matches the old behavior.
+func detachOtherClients(tmuxPath, target string) {
+	self, err := exec.Command(tmuxPath, "display-message", "-p", "#{client_tty}").Output()
+	if err != nil {
+		return
+	}
+	selfTTY := strings.TrimSpace(string(self))
+
+	out, err := exec.Command(tmuxPath, "list-clients", "-t", target, "-F", "#{client_tty}").Output()
+	if err != nil {
+		return
+	}
+	for _, tty := range strings.Fields(string(out)) {
+		if tty == selfTTY {
+			continue
+		}
+		_ = exec.Command(tmuxPath, "detach-client", "-t", tty).Run()
+	}
 }
