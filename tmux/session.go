@@ -10,7 +10,7 @@ import (
 
 // #{session_id} comes first: it cannot contain the delimiter, so it stays
 // intact even when a free-form field (name, path) shifts later columns.
-const listFormat = "#{session_id}|#{session_name}|#{session_windows}|#{session_created}|#{session_attached}|#{pane_current_path}|#{session_activity}|#{pane_current_command}|#{pane_pid}"
+const listFormat = "#{session_id}|#{session_name}|#{session_windows}|#{session_created}|#{session_attached}|#{pane_current_path}|#{session_activity}|#{pane_current_command}|#{pane_pid}|#{pane_id}"
 
 // ListSessions returns all tmux sessions sorted by attached status and recent activity.
 func ListSessions() ([]Session, error) {
@@ -48,8 +48,8 @@ func ListSessions() ([]Session, error) {
 }
 
 func parseLine(line string) (Session, error) {
-	parts := strings.SplitN(line, "|", 9)
-	if len(parts) < 9 {
+	parts := strings.SplitN(line, "|", 10)
+	if len(parts) < 10 {
 		return Session{}, fmt.Errorf("unexpected format: %s", line)
 	}
 
@@ -72,6 +72,7 @@ func parseLine(line string) (Session, error) {
 		Directory:     parts[5],
 		ActiveCommand: activeCommand,
 		PanePID:       panePID,
+		ActivePaneID:  parts[9],
 		GitBranch:     gitInfo.Branch,
 		IsWorktree:    gitInfo.IsWorktree,
 	}, nil

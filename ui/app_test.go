@@ -4,10 +4,88 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/lunemis/mux/tmux"
 )
+
+// tick마다 이전 호출 완료 여부와 무관하게 loadSessions를 다시 dispatch하면,
+// 느린 호스트에서 tmux 명령이 무한 적체되어 서버(와 클라이언트 키 입력)가
+// 굶는다. in-flight 플래그는 응답이 돌아와야만 풀린다.
+func TestTickGuardsDuplicateSessionLoads(t *testing.T) {
+	m := NewModel()
+
+	updated, _ := m.Update(tickMsg(time.Time{}))
+	m = updated.(Model)
+	if !m.sessionsInFlight {
+		t.Fatal("first tick should mark the session load in flight")
+	}
+
+	// Second tick while the load is still pending must keep the flag set
+	// (and therefore skip a duplicate dispatch).
+	updated, _ = m.Update(tickMsg(time.Time{}))
+	m = updated.(Model)
+	if !m.sessionsInFlight {
+		t.Fatal("pending session load must stay in flight across ticks")
+	}
+
+	updated, _ = m.Update(sessionsLoadedMsg{})
+	m = updated.(Model)
+	if m.sessionsInFlight {
+		t.Error("sessionsLoadedMsg should clear the in-flight flag")
+	}
+}
+
+func TestPreviewAndTokenFlagsClearOnResponses(t *testing.T) {
+	m := NewModel()
+	m.previewInFlight = true
+	m.tokenInFlight = true
+
+	updated, _ := m.Update(previewLoadedMsg{})
+	m = updated.(Model)
+	if m.previewInFlight {
+		t.Error("previewLoadedMsg should clear the in-flight flag")
+	}
+
+	updated, _ = m.Update(tokenUsageLoadedMsg{})
+	m = updated.(Model)
+	if m.tokenInFlight {
+		t.Error("tokenUsageLoadedMsg should clear the in-flight flag")
+	}
+}
+
+// mux 자신이 떠 있는 pane을 capture하면 직전 프레임이 preview에 되먹임되어
+// 내용이 매 tick 달라지고, preview 패널 전체가 초당 2회 다시 그려진다 —
+// SSH에서는 이 스트림만으로 클라이언트가 버벅인다. 자기 pane은 capture를
+// 건너뛰고 placeholder를 보여준다.
+func TestSelfPreviewSkipsCaptureAndRendersPlaceholder(t *testing.T) {
+	m := NewModel()
+	m.selfPaneID = "%7"
+	m.width = 80
+	m.height = 20
+
+	updated, _ := m.Update(sessionsLoadedMsg{sessions: []tmux.Session{
+		{Name: "work", ID: "$1", ActivePaneID: "%7"},
+	}})
+	m = updated.(Model)
+
+	if cmd := m.refreshCurrentPreview(); cmd != nil {
+		t.Error("capturing our own pane must be skipped")
+	}
+	if m.previewInFlight {
+		t.Error("skipped capture must not mark the preview in flight")
+	}
+	if !strings.Contains(m.View(), "preview skipped") {
+		t.Error("self-pane preview should render the placeholder text")
+	}
+
+	// A different pane behaves normally.
+	m.selfPaneID = "%99"
+	if cmd := m.refreshCurrentPreview(); cmd == nil {
+		t.Error("non-self pane must still dispatch a capture")
+	}
+}
 
 func TestSessionsLoadedClearsListWhenEmpty(t *testing.T) {
 	m := NewModel()

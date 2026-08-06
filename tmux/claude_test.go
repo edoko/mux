@@ -1,11 +1,31 @@
 package tmux
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// FindClaudeSession은 UI가 매 tick(500ms)마다 호출한다. 결과(실패 포함)를
+// TTL 캐시하지 않으면 tick마다 pgrep 프로세스가 새로 뜬다.
+func TestFindClaudeSessionCachesNegativeResult(t *testing.T) {
+	withMock(t, func(m *mockRunner) {
+		m.OnOutput(nil, fmt.Errorf("no children"), "pgrep", "-P", "4242")
+
+		if _, _, err := FindClaudeSession(4242); err == nil {
+			t.Fatal("expected error when pane has no children")
+		}
+		if _, _, err := FindClaudeSession(4242); err == nil {
+			t.Fatal("expected cached error on second lookup")
+		}
+
+		if got := m.outputCalls["pgrep -P 4242"]; got != 1 {
+			t.Errorf("pgrep ran %d times, want 1 (second lookup must hit the cache)", got)
+		}
+	})
+}
 
 func TestEncodePath(t *testing.T) {
 	tests := []struct {
